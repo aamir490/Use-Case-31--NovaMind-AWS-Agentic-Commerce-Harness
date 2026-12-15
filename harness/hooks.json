@@ -1,0 +1,6 @@
+[
+  {"beforeInvocation":{"name":"validate_request","target":{"lambda":{"arn":"${HooksLambdaArn}","timeoutSeconds":5,"failureMode":"deny"}}}},
+  {"beforeToolCall":{"name":"authorize_tool","target":{"lambda":{"arn":"${HooksLambdaArn}","timeoutSeconds":5,"failureMode":"deny"}}}},
+  {"afterToolCall":{"name":"redacted_tool_telemetry","target":{"lambda":{"arn":"${HooksLambdaArn}","timeoutSeconds":5,"failureMode":"deny"}}}},
+  {"afterInvocation":{"name":"redacted_invocation_telemetry","target":{"lambda":{"arn":"${HooksLambdaArn}","timeoutSeconds":5,"failureMode":"deny"}}}}
+]

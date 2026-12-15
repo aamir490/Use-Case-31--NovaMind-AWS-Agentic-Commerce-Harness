@@ -1,0 +1,6 @@
+{
+  "status": "candidate_only",
+  "api": "Amazon Bedrock ConverseStream guardrail configuration on Harness model",
+  "why_not_configured": "Official Harness model documentation supports AdditionalParams.guardrailConfig for ConverseStream. Configure the native guardrail identifier/version only after creation, same-region validation, and a focused Nova 2 Lite plus Harness compatibility test; no guardrail is provisioned or attached here.",
+  "must_not_claim": "No native Guardrails resource or live enforcement exists in this local build."
+}

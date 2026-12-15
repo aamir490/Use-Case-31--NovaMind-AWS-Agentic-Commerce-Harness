@@ -1,0 +1,1 @@
+"""NovaMind independent commerce application."""

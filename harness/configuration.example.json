@@ -1,0 +1,11 @@
+{
+  "harnessName": "your-harness-name",
+  "model": {"bedrockModelConfig": {"modelId": "SET_TO_AN_AVAILABLE_MODEL_OR_INFERENCE_PROFILE", "inferenceConfig": {"maxTokens": 1200, "temperature": 0.2}}},
+  "memory": {"disabled": {}},
+  "maxIterations": 6,
+  "maxTokens": 1800,
+  "timeoutSeconds": 120,
+  "allowedTools": ["commerce-catalog___search_products", "commerce-catalog___get_product_details", "commerce-catalog___compare_products", "commerce-catalog___check_inventory", "commerce-catalog___search_store_policies", "get_my_orders", "track_order", "request_return", "get_return_status"],
+  "tools": ["agentcore_gateway:commerce_catalog", "inline_function:get_my_orders", "inline_function:track_order", "inline_function:request_return", "inline_function:get_return_status"],
+  "restrictions": ["no shell", "no read/write/edit", "no browser", "no code interpreter", "no arbitrary external MCP", "no agent runtime command"]
+}

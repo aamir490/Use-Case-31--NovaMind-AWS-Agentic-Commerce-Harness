@@ -1,0 +1,412 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: NovaMind Commerce development foundation; phase A resources, no deployment performed.
+Parameters:
+  ShopifySecretArn:
+    Type: String
+    Description: Existing Secrets Manager ARN; secret value is never a template parameter.
+  ShopifyStoreMode:
+    Type: String
+    Default: production
+    AllowedValues: [production, password_protected_development]
+    Description: Explicit Shopify storefront mode; development fallback requires an approved override.
+  ArtifactBucketName:
+    Type: String
+    AllowedPattern: '^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$'
+    Description: Pre-created private S3 bucket for reviewed Lambda ZIPs; separate from website bucket.
+  ApiLambdaZip:
+    Type: String
+    Description: S3 object key for reviewed Linux x86_64 Lambda ZIP.
+  WorkerLambdaZip:
+    Type: String
+  ToolsLambdaZip:
+    Type: String
+  HooksLambdaZip:
+    Type: String
+  FrontendLambdaZip:
+    Type: String
+    Description: S3 object key for the separately packaged frontend-serving Lambda.
+  HarnessArn:
+    Type: String
+    Default: UNBOUND
+    AllowedPattern: '^(UNBOUND|arn:[a-z0-9-]+:bedrock-agentcore:[a-z0-9-]+:[0-9]{12}:harness/[A-Za-z0-9_-]+)$'
+    Description: Exact Phase B Harness ARN from the Harness Arn attribute; set only after Phase B exists.
+Conditions:
+  HarnessBound: !Not [!Equals [!Ref HarnessArn, UNBOUND]]
+Resources:
+  StateTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: novamind-commerce-dev-state
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - {AttributeName: PK, AttributeType: S}
+        - {AttributeName: SK, AttributeType: S}
+        - {AttributeName: GSI1PK, AttributeType: S}
+        - {AttributeName: GSI1SK, AttributeType: S}
+      KeySchema:
+        - {AttributeName: PK, KeyType: HASH}
+        - {AttributeName: SK, KeyType: RANGE}
+      GlobalSecondaryIndexes:
+        - IndexName: GSI1
+          KeySchema:
+            - {AttributeName: GSI1PK, KeyType: HASH}
+            - {AttributeName: GSI1SK, KeyType: RANGE}
+          Projection: {ProjectionType: ALL}
+      TimeToLiveSpecification: {AttributeName: ttl, Enabled: true}
+      PointInTimeRecoverySpecification: {PointInTimeRecoveryEnabled: true}
+      SSESpecification: {SSEEnabled: true}
+      Tags: [{Key: Project, Value: novamind-commerce}, {Key: Environment, Value: dev}]
+  Users:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: novamind-commerce-dev-users
+      AdminCreateUserConfig: {AllowAdminCreateUserOnly: true}
+      AutoVerifiedAttributes: [email]
+      Schema:
+        - {Name: email, Required: true, Mutable: true}
+  CustomerGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties: {GroupName: Customer, UserPoolId: !Ref Users, Description: Customer access}
+  AdminGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties: {GroupName: Administrator, UserPoolId: !Ref Users, Description: Application administrator access only}
+  ApiScope:
+    Type: AWS::Cognito::UserPoolResourceServer
+    Properties:
+      Identifier: novamind
+      Name: NovaMind Commerce API
+      UserPoolId: !Ref Users
+      Scopes: [{ScopeName: api, ScopeDescription: Invoke protected Commerce API}]
+  UserClient:
+    Type: AWS::Cognito::UserPoolClient
+    DependsOn: ApiScope
+    Properties:
+      ClientName: novamind-commerce-dev-spa
+      UserPoolId: !Ref Users
+      GenerateSecret: false
+      AllowedOAuthFlowsUserPoolClient: true
+      AllowedOAuthFlows: [code]
+      AllowedOAuthScopes: [openid, email, novamind/api]
+      SupportedIdentityProviders: [COGNITO]
+      CallbackURLs: [!Sub '${FrontendHttpApi.ApiEndpoint}/callback']
+      LogoutURLs: [!Sub '${FrontendHttpApi.ApiEndpoint}/']
+      ExplicitAuthFlows: [ALLOW_USER_SRP_AUTH, ALLOW_REFRESH_TOKEN_AUTH]
+      PreventUserExistenceErrors: ENABLED
+      AccessTokenValidity: 15
+      IdTokenValidity: 15
+      TokenValidityUnits: {AccessToken: minutes, IdToken: minutes}
+  UserPoolDomain:
+    Type: AWS::Cognito::UserPoolDomain
+    Properties: {Domain: novamind-commerce-dev, UserPoolId: !Ref Users}
+  WebBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketEncryption: {ServerSideEncryptionConfiguration: [{ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}}]}
+      PublicAccessBlockConfiguration: {BlockPublicAcls: true, BlockPublicPolicy: true, IgnorePublicAcls: true, RestrictPublicBuckets: true}
+      VersioningConfiguration: {Status: Enabled}
+  FrontendRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: novamind-commerce-dev-frontend-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement: [{Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: sts:AssumeRole}]
+      Policies:
+        - PolicyName: serve-private-frontend-and-log
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - {Sid: ReadFrontendObjects, Effect: Allow, Action: s3:GetObject, Resource: !Sub '${WebBucket.Arn}/frontend/*'}
+              - {Sid: ResolveMissingFrontendObjects, Effect: Allow, Action: s3:ListBucket, Resource: !GetAtt WebBucket.Arn, Condition: {StringLike: {'s3:prefix': ['frontend/*']}}}
+              - {Sid: WriteFrontendLogs, Effect: Allow, Action: [logs:CreateLogStream, logs:PutLogEvents], Resource: !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/novamind-commerce-dev-frontend:*'}
+  ApiRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: novamind-commerce-dev-api-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement: [{Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: sts:AssumeRole}]
+      ManagedPolicyArns: [arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole]
+      Policies:
+        - PolicyName: owner-state-and-dispatch
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - {Effect: Allow, Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:UpdateItem, dynamodb:Query], Resource: [!GetAtt StateTable.Arn, !Sub '${StateTable.Arn}/index/GSI1']}
+              - {Effect: Allow, Action: lambda:InvokeFunction, Resource: !GetAtt Worker.Arn}
+              - {Effect: Allow, Action: secretsmanager:GetSecretValue, Resource: !Ref ShopifySecretArn}
+  WorkerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: novamind-commerce-dev-worker-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement: [{Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: sts:AssumeRole}]
+      ManagedPolicyArns: [arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole]
+      Policies:
+        - PolicyName: worker-state-shop-secret-harness
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - {Effect: Allow, Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:UpdateItem, dynamodb:Query], Resource: [!GetAtt StateTable.Arn, !Sub '${StateTable.Arn}/index/GSI1']}
+              - {Effect: Allow, Action: secretsmanager:GetSecretValue, Resource: !Ref ShopifySecretArn}
+  WorkerHarnessPolicy:
+    Type: AWS::IAM::Policy
+    Condition: HarnessBound
+    Properties:
+      PolicyName: worker-exact-managed-harness
+      Roles: [!Ref WorkerRole]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action: [bedrock-agentcore:InvokeHarness, bedrock-agentcore:InvokeAgentRuntime]
+            Resource: !Ref HarnessArn
+  ToolsRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: novamind-commerce-dev-tools-role
+      AssumeRolePolicyDocument: {Version: '2012-10-17', Statement: [{Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: sts:AssumeRole}]}
+      ManagedPolicyArns: [arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole]
+      Policies:
+        - PolicyName: ShopifyReadSecret
+          PolicyDocument: {Version: '2012-10-17', Statement: [{Effect: Allow, Action: secretsmanager:GetSecretValue, Resource: !Ref ShopifySecretArn}]}
+  GatewayRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: novamind-commerce-dev-gateway-role
+      AssumeRolePolicyDocument: {Version: '2012-10-17', Statement: [{Effect: Allow, Principal: {Service: bedrock-agentcore.amazonaws.com}, Action: sts:AssumeRole, Condition: {StringEquals: {aws:SourceAccount: !Ref AWS::AccountId}, ArnLike: {aws:SourceArn: !Sub 'arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:gateway/novamind-commerce-dev-gateway-*'}}}]}
+      Policies:
+        - PolicyName: InvokeCommerceTools
+          PolicyDocument: {Version: '2012-10-17', Statement: [{Effect: Allow, Action: lambda:InvokeFunction, Resource: !GetAtt Tools.Arn}]}
+  Api:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: novamind-commerce-dev-api
+      Runtime: python3.12
+      Handler: commerce.api.lambda_handler
+      Role: !GetAtt ApiRole.Arn
+      Code: {S3Bucket: !Ref ArtifactBucketName, S3Key: !Ref ApiLambdaZip}
+      Timeout: 15
+      MemorySize: 512
+      Environment: {Variables: {APP_MODE: production, STATE_TABLE_NAME: !Ref StateTable, WORKER_FUNCTION_NAME: novamind-commerce-dev-agent-worker, SHOPIFY_SECRET_ARN: !Ref ShopifySecretArn, SHOPIFY_SHOP_DOMAIN: your-store.myshopify.com, SHOPIFY_API_VERSION: '2026-10', SHOPIFY_STORE_MODE: !Ref ShopifyStoreMode, HARNESS_ARN: !Ref HarnessArn, GATEWAY_ARN: !GetAtt Gateway.GatewayArn, COGNITO_ISSUER: !Sub 'https://cognito-idp.${AWS::Region}.${AWS::URLSuffix}/${Users}', COGNITO_CLIENT_ID: !Ref UserClient, ALLOWED_ORIGINS: !GetAtt FrontendHttpApi.ApiEndpoint}}
+  Frontend:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: novamind-commerce-dev-frontend
+      Runtime: python3.12
+      Handler: commerce.frontend.lambda_handler
+      Role: !GetAtt FrontendRole.Arn
+      Code: {S3Bucket: !Ref ArtifactBucketName, S3Key: !Ref FrontendLambdaZip}
+      Timeout: 10
+      MemorySize: 256
+      Environment: {Variables: {WEBSITE_BUCKET_NAME: !Ref WebBucket}}
+  Worker:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: novamind-commerce-dev-agent-worker
+      Runtime: python3.12
+      Handler: commerce.worker.lambda_handler
+      Role: !GetAtt WorkerRole.Arn
+      Code: {S3Bucket: !Ref ArtifactBucketName, S3Key: !Ref WorkerLambdaZip}
+      Timeout: 125
+      MemorySize: 1024
+      Environment: {Variables: {STATE_TABLE_NAME: !Ref StateTable, SHOPIFY_SECRET_ARN: !Ref ShopifySecretArn, SHOPIFY_SHOP_DOMAIN: your-store.myshopify.com, SHOPIFY_API_VERSION: '2026-10', SHOPIFY_STORE_MODE: !Ref ShopifyStoreMode, HARNESS_ARN: !Ref HarnessArn, GATEWAY_ARN: !GetAtt Gateway.GatewayArn}}
+  Tools:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: novamind-commerce-dev-tools
+      Runtime: python3.12
+      Handler: commerce.tools.lambda_handler
+      Role: !GetAtt ToolsRole.Arn
+      Code: {S3Bucket: !Ref ArtifactBucketName, S3Key: !Ref ToolsLambdaZip}
+      Timeout: 20
+      MemorySize: 512
+      Environment: {Variables: {SHOPIFY_SECRET_ARN: !Ref ShopifySecretArn, SHOPIFY_SHOP_DOMAIN: your-store.myshopify.com, SHOPIFY_API_VERSION: '2026-10', SHOPIFY_STORE_MODE: !Ref ShopifyStoreMode, APP_MODE: production}}
+  Gateway:
+    Type: AWS::BedrockAgentCore::Gateway
+    Properties:
+      Name: novamind-commerce-dev-gateway
+      Description: Read-only NovaMind catalog and internal demo policy tools
+      ProtocolType: MCP
+      AuthorizerType: AWS_IAM
+      RoleArn: !GetAtt GatewayRole.Arn
+      Tags: {Project: novamind-commerce, Environment: dev}
+  CatalogTarget:
+    Type: AWS::BedrockAgentCore::GatewayTarget
+    Properties:
+      GatewayIdentifier: !GetAtt Gateway.GatewayIdentifier
+      Name: commerce-catalog
+      Description: Five read-only product, inventory, and demo policy tools
+      CredentialProviderConfigurations: [{CredentialProviderType: GATEWAY_IAM_ROLE}]
+      TargetConfiguration:
+        Mcp:
+          Lambda:
+            LambdaArn: !GetAtt Tools.Arn
+            ToolSchema:
+              InlinePayload:
+                - Name: search_products
+                  Description: Search published storefront products by text.
+                  InputSchema: {Type: object, Required: [query], Properties: {query: {Type: string}, limit: {Type: integer}}}
+                - Name: get_product_details
+                  Description: Read one published product and its variants.
+                  InputSchema: {Type: object, Required: [product_id], Properties: {product_id: {Type: string}}}
+                - Name: compare_products
+                  Description: Compare two to four published products.
+                  InputSchema: {Type: object, Required: [product_ids], Properties: {product_ids: {Type: array, Items: {Type: string}}}}
+                - Name: check_inventory
+                  Description: Read variant and location inventory for a published product.
+                  InputSchema: {Type: object, Required: [product_id], Properties: {product_id: {Type: string}}}
+                - Name: search_store_policies
+                  Description: Search independently authored demo policy statements.
+                  InputSchema: {Type: object, Properties: {query: {Type: string}}}
+  HooksRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: novamind-commerce-dev-hooks-role
+      AssumeRolePolicyDocument: {Version: '2012-10-17', Statement: [{Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: sts:AssumeRole}]}
+      ManagedPolicyArns: [arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole]
+  Hooks:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: novamind-commerce-dev-hooks
+      Runtime: python3.12
+      Handler: commerce.hooks.lambda_handler
+      Role: !GetAtt HooksRole.Arn
+      Code: {S3Bucket: !Ref ArtifactBucketName, S3Key: !Ref HooksLambdaZip}
+      Timeout: 8
+      MemorySize: 256
+  WorkerAsyncConfig:
+    Type: AWS::Lambda::EventInvokeConfig
+    Properties: {FunctionName: !Ref Worker, Qualifier: '$LATEST', MaximumEventAgeInSeconds: 120, MaximumRetryAttempts: 1}
+  HttpApi:
+    Type: AWS::ApiGatewayV2::Api
+    Properties:
+      Name: novamind-commerce-dev-api
+      ProtocolType: HTTP
+      CorsConfiguration: {AllowOrigins: [!GetAtt FrontendHttpApi.ApiEndpoint], AllowMethods: [GET, POST, OPTIONS], AllowHeaders: [authorization, content-type, idempotency-key], MaxAge: 300}
+  ApiIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties: {ApiId: !Ref HttpApi, IntegrationType: AWS_PROXY, IntegrationUri: !GetAtt Api.Arn, PayloadFormatVersion: '2.0', TimeoutInMillis: 15000}
+  ApiJwtAuthorizer:
+    Type: AWS::ApiGatewayV2::Authorizer
+    DependsOn: ApiScope
+    Properties: {ApiId: !Ref HttpApi, Name: commerce-jwt, AuthorizerType: JWT, IdentitySource: ['$request.header.Authorization'], JwtConfiguration: {Audience: [!Ref UserClient], Issuer: !Sub 'https://cognito-idp.${AWS::Region}.${AWS::URLSuffix}/${Users}'}}
+  PublicHealthRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties: {ApiId: !Ref HttpApi, RouteKey: 'GET /health', Target: !Sub 'integrations/${ApiIntegration}'}
+  MeRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties: {ApiId: !Ref HttpApi, RouteKey: 'GET /me', AuthorizationType: JWT, AuthorizerId: !Ref ApiJwtAuthorizer, AuthorizationScopes: [novamind/api], Target: !Sub 'integrations/${ApiIntegration}'}
+  CatalogSearchRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties: {ApiId: !Ref HttpApi, RouteKey: 'GET /catalog/products', AuthorizationType: JWT, AuthorizerId: !Ref ApiJwtAuthorizer, AuthorizationScopes: [novamind/api], Target: !Sub 'integrations/${ApiIntegration}'}
+  CatalogCompareRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties: {ApiId: !Ref HttpApi, RouteKey: 'POST /catalog/compare', AuthorizationType: JWT, AuthorizerId: !Ref ApiJwtAuthorizer, AuthorizationScopes: [novamind/api], Target: !Sub 'integrations/${ApiIntegration}'}
+  JobsRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties: {ApiId: !Ref HttpApi, RouteKey: 'POST /agent/jobs', AuthorizationType: JWT, AuthorizerId: !Ref ApiJwtAuthorizer, AuthorizationScopes: [novamind/api], Target: !Sub 'integrations/${ApiIntegration}'}
+  JobReadRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties: {ApiId: !Ref HttpApi, RouteKey: 'GET /agent/jobs/{job_id}', AuthorizationType: JWT, AuthorizerId: !Ref ApiJwtAuthorizer, AuthorizationScopes: [novamind/api], Target: !Sub 'integrations/${ApiIntegration}'}
+  ReturnsRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties: {ApiId: !Ref HttpApi, RouteKey: 'GET /returns', AuthorizationType: JWT, AuthorizerId: !Ref ApiJwtAuthorizer, AuthorizationScopes: [novamind/api], Target: !Sub 'integrations/${ApiIntegration}'}
+  MyOrdersRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties: {ApiId: !Ref HttpApi, RouteKey: 'GET /my/orders', AuthorizationType: JWT, AuthorizerId: !Ref ApiJwtAuthorizer, AuthorizationScopes: [novamind/api], Target: !Sub 'integrations/${ApiIntegration}'}
+  ReturnProposalRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties: {ApiId: !Ref HttpApi, RouteKey: 'POST /returns/proposals', AuthorizationType: JWT, AuthorizerId: !Ref ApiJwtAuthorizer, AuthorizationScopes: [novamind/api], Target: !Sub 'integrations/${ApiIntegration}'}
+  ReturnReadRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties: {ApiId: !Ref HttpApi, RouteKey: 'GET /returns/{return_id}', AuthorizationType: JWT, AuthorizerId: !Ref ApiJwtAuthorizer, AuthorizationScopes: [novamind/api], Target: !Sub 'integrations/${ApiIntegration}'}
+  ReturnConfirmRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties: {ApiId: !Ref HttpApi, RouteKey: 'POST /returns/confirm', AuthorizationType: JWT, AuthorizerId: !Ref ApiJwtAuthorizer, AuthorizationScopes: [novamind/api], Target: !Sub 'integrations/${ApiIntegration}'}
+  AdminApprovalsRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties: {ApiId: !Ref HttpApi, RouteKey: 'GET /admin/approvals', AuthorizationType: JWT, AuthorizerId: !Ref ApiJwtAuthorizer, AuthorizationScopes: [novamind/api], Target: !Sub 'integrations/${ApiIntegration}'}
+  AdminDecisionRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties: {ApiId: !Ref HttpApi, RouteKey: 'POST /admin/approvals/{return_id}/decision', AuthorizationType: JWT, AuthorizerId: !Ref ApiJwtAuthorizer, AuthorizationScopes: [novamind/api], Target: !Sub 'integrations/${ApiIntegration}'}
+  AdminMappingRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties: {ApiId: !Ref HttpApi, RouteKey: 'POST /admin/customer-mappings', AuthorizationType: JWT, AuthorizerId: !Ref ApiJwtAuthorizer, AuthorizationScopes: [novamind/api], Target: !Sub 'integrations/${ApiIntegration}'}
+  AdminTelemetryRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties: {ApiId: !Ref HttpApi, RouteKey: 'GET /admin/telemetry', AuthorizationType: JWT, AuthorizerId: !Ref ApiJwtAuthorizer, AuthorizationScopes: [novamind/api], Target: !Sub 'integrations/${ApiIntegration}'}
+  AdminCapabilitiesRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties: {ApiId: !Ref HttpApi, RouteKey: 'GET /admin/capabilities', AuthorizationType: JWT, AuthorizerId: !Ref ApiJwtAuthorizer, AuthorizationScopes: [novamind/api], Target: !Sub 'integrations/${ApiIntegration}'}
+  ConversationsRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties: {ApiId: !Ref HttpApi, RouteKey: 'GET /conversations', AuthorizationType: JWT, AuthorizerId: !Ref ApiJwtAuthorizer, AuthorizationScopes: [novamind/api], Target: !Sub 'integrations/${ApiIntegration}'}
+  ConversationReadRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties: {ApiId: !Ref HttpApi, RouteKey: 'GET /conversations/{conversation_id}', AuthorizationType: JWT, AuthorizerId: !Ref ApiJwtAuthorizer, AuthorizationScopes: [novamind/api], Target: !Sub 'integrations/${ApiIntegration}'}
+  ApiStage:
+    Type: AWS::ApiGatewayV2::Stage
+    Properties: {ApiId: !Ref HttpApi, StageName: '$default', AutoDeploy: true, DefaultRouteSettings: {ThrottlingBurstLimit: 10, ThrottlingRateLimit: 5}}
+  ApiInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties: {Action: lambda:InvokeFunction, FunctionName: !Ref Api, Principal: apigateway.amazonaws.com, SourceArn: !Sub 'arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${HttpApi}/*/*'}
+  FrontendHttpApi:
+    Type: AWS::ApiGatewayV2::Api
+    Properties:
+      Name: novamind-commerce-dev-frontend
+      ProtocolType: HTTP
+  FrontendIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties: {ApiId: !Ref FrontendHttpApi, IntegrationType: AWS_PROXY, IntegrationUri: !GetAtt Frontend.Arn, PayloadFormatVersion: '2.0', TimeoutInMillis: 10000}
+  FrontendRootGetRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties: {ApiId: !Ref FrontendHttpApi, RouteKey: 'GET /', Target: !Sub 'integrations/${FrontendIntegration}'}
+  FrontendRootHeadRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties: {ApiId: !Ref FrontendHttpApi, RouteKey: 'HEAD /', Target: !Sub 'integrations/${FrontendIntegration}'}
+  FrontendProxyGetRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties: {ApiId: !Ref FrontendHttpApi, RouteKey: 'GET /{proxy+}', Target: !Sub 'integrations/${FrontendIntegration}'}
+  FrontendProxyHeadRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties: {ApiId: !Ref FrontendHttpApi, RouteKey: 'HEAD /{proxy+}', Target: !Sub 'integrations/${FrontendIntegration}'}
+  FrontendStage:
+    Type: AWS::ApiGatewayV2::Stage
+    Properties: {ApiId: !Ref FrontendHttpApi, StageName: '$default', AutoDeploy: true, DefaultRouteSettings: {ThrottlingBurstLimit: 10, ThrottlingRateLimit: 5}}
+  FrontendApiInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties: {Action: lambda:InvokeFunction, FunctionName: !Ref Frontend, Principal: apigateway.amazonaws.com, SourceArn: !Sub 'arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${FrontendHttpApi}/*/*'}
+  ApiLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties: {LogGroupName: /aws/lambda/novamind-commerce-dev-api, RetentionInDays: 30}
+  WorkerLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties: {LogGroupName: /aws/lambda/novamind-commerce-dev-agent-worker, RetentionInDays: 30}
+  ToolsLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties: {LogGroupName: /aws/lambda/novamind-commerce-dev-tools, RetentionInDays: 30}
+  HooksLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties: {LogGroupName: /aws/lambda/novamind-commerce-dev-hooks, RetentionInDays: 30}
+  FrontendLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties: {LogGroupName: /aws/lambda/novamind-commerce-dev-frontend, RetentionInDays: 30}
+Outputs:
+  ApiFunction: {Value: !Ref Api}
+  ApiEndpoint: {Value: !GetAtt HttpApi.ApiEndpoint}
+  StateTable: {Value: !Ref StateTable}
+  UserPoolId: {Value: !Ref Users}
+  UserPoolClientId: {Value: !Ref UserClient}
+  CognitoIssuer: {Value: !Sub 'https://cognito-idp.${AWS::Region}.${AWS::URLSuffix}/${Users}'}
+  CognitoDomain: {Value: !Sub 'https://${UserPoolDomain}.auth.${AWS::Region}.amazoncognito.com'}
+  WebBucket: {Value: !Ref WebBucket}
+  FrontendUrl: {Value: !GetAtt FrontendHttpApi.ApiEndpoint}
+  GatewayArn: {Value: !GetAtt Gateway.GatewayArn}
+  HooksLambdaArn: {Value: !GetAtt Hooks.Arn}
+

@@ -1,0 +1,13 @@
+import {afterEach,describe,expect,it,vi} from 'vitest';
+import {cleanup,fireEvent,render,screen,within} from '@testing-library/react';
+import {AdminOperations,type AdminApproval} from './AdminOperations';
+afterEach(cleanup);
+const row:AdminApproval={return_id:'r-1',order_name:'#LIVE-1',status:'PENDING_APPROVAL',reason:'Test return',created_at:1};
+const base={preview:false,items:[row],load:{kind:'ready' as const},refreshing:false,onDecision:vi.fn(),notice:''};
+describe('admin operations',()=>{
+ it('labels preview and exposes no decision controls or live records',()=>{const decide=vi.fn();render(<AdminOperations {...base} preview onDecision={decide}/>);expect(screen.getByText(/DEMO DATA/)).toBeTruthy();expect(screen.queryByText('#LIVE-1')).toBeNull();expect(screen.queryByRole('button',{name:'Approve'})).toBeNull();expect(decide).not.toHaveBeenCalled();});
+ it('filters, sorts, clears and shows synthetic details',()=>{render(<AdminOperations {...base} preview/>);fireEvent.change(screen.getByLabelText('Search approval requests'),{target:{value:'incorrect size'}});expect(screen.queryByText('#DEMO-1001')).toBeNull();fireEvent.click(screen.getByRole('button',{name:'Details'}));expect(within(screen.getByRole('complementary',{name:'Approval request details'})).getByText('DEMO-RET-002')).toBeTruthy();fireEvent.click(screen.getByRole('button',{name:'Close details'}));fireEvent.click(screen.getByRole('button',{name:'Clear filters'}));fireEvent.change(screen.getByLabelText('Sort approval requests'),{target:{value:'oldest'}});expect(screen.getAllByRole('button',{name:'Details'})).toHaveLength(3);expect(screen.getAllByRole('heading',{level:3})[0].textContent).toBe('#DEMO-1003');});
+ it('does not show stale or synthetic records when live load fails',()=>{render(<AdminOperations {...base} load={{kind:'error',message:'Approval queue: Not found'}}/>);expect(screen.getByRole('alert').textContent).toContain('Not found');expect(screen.queryByText('#LIVE-1')).toBeNull();expect(screen.queryByText('No pending approvals.')).toBeNull();});
+ it('passes only the selected pending record to the existing decision handler',()=>{const decide=vi.fn();render(<AdminOperations {...base} items={[row,{...row,return_id:'closed',order_name:'#CLOSED',status:'APPROVED'}]} onDecision={decide}/>);expect(screen.queryByText('#CLOSED')).toBeNull();fireEvent.click(screen.getByRole('button',{name:'Approve'}));expect(decide).toHaveBeenCalledWith('r-1','approve');});
+ it('disables decisions while saving or refreshing',()=>{render(<AdminOperations {...base} refreshing/>);expect((screen.getByRole('button',{name:'Approve'}) as HTMLButtonElement).disabled).toBe(true);});
+});

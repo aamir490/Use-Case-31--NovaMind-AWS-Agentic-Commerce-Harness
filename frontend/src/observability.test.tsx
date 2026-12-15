@@ -1,0 +1,14 @@
+import {afterEach,describe,it,expect,vi} from 'vitest';
+import {cleanup,fireEvent,render,screen} from '@testing-library/react';
+import {normalize,summarize,Observability} from './Observability';
+import {App} from './main';
+vi.mock('echarts/core',()=>({use:vi.fn(),init:()=>({setOption:vi.fn(),resize:vi.fn(),dispose:vi.fn()})}));
+afterEach(()=>{cleanup();vi.unstubAllEnvs();vi.unstubAllGlobals();});
+describe('observability dashboard',()=>{
+ it('loads the lazy analytics workspace and leaves it without preview API requests',async()=>{vi.stubEnv('VITE_LANDING_PREVIEW','true');const fetcher=vi.fn();vi.stubGlobal('fetch',fetcher);render(<App/>);fireEvent.click(screen.getByRole('button',{name:'Launch local workspace'}));expect(screen.queryByRole('region',{name:'Harness telemetry dashboard'})).toBeNull();fireEvent.click(screen.getByRole('button',{name:'Switch demo role'}));fireEvent.click(screen.getByRole('button',{name:'Observability & FinOps'}));await screen.findByRole('region',{name:'Harness telemetry dashboard'}, {timeout:10000});expect(screen.getByRole('img',{name:'Job duration trend'})).toBeTruthy();fireEvent.click(screen.getByRole('button',{name:'Shopping Studio'}));expect(screen.queryByRole('region',{name:'Harness telemetry dashboard'})).toBeNull();expect(fetcher).not.toHaveBeenCalled();},15000);
+ it('keeps missing token counts unavailable',()=>{const s=summarize([{created_at:1,status:'SUCCEEDED',duration_ms:1000}]);expect(s.input).toBeNull();expect(s.output).toBeNull();expect(s.mean).toBe(1000);});
+ it('computes nearest-rank p95 and reports token coverage',()=>{const s=summarize([{created_at:1,status:'FAILED',duration_ms:2000,input_tokens:0},{created_at:2,status:'SUCCEEDED',duration_ms:1000,input_tokens:10,output_tokens:4}]);expect(s.p95).toBe(2000);expect(s.mean).toBe(1500);expect(s.input).toBe(10);expect(s.inputCount).toBe(2);expect(s.outputCount).toBe(1);});
+ it('does not fabricate invalid duration or token values',()=>{const r=normalize([{created_at:1,status:'FAILED',duration_ms:-1,input_tokens:-10}]);expect(summarize(r).mean).toBeNull();expect(summarize(r).input).toBeNull();});
+ it('labels demo data and filters and resets',()=>{render(<Observability metrics={[]} load={{kind:'idle'}} preview theme="dark"/>);expect(screen.getByText(/DEMO DATA/)).toBeTruthy();fireEvent.change(screen.getByLabelText('Execution status'),{target:{value:'FAILED'}});expect(screen.getAllByRole('row').length).toBe(5);fireEvent.click(screen.getByRole('button',{name:'Reset filters'}));expect(screen.getAllByRole('row').length).toBe(21);});
+ it('never substitutes sample data in live mode',()=>{render(<Observability metrics={[]} load={{kind:'ready'}} preview={false} theme="light"/>);expect(screen.getByText('No matching telemetry records.')).toBeTruthy();expect(screen.queryByText(/DEMO DATA/)).toBeNull();expect(screen.queryByRole('img')).toBeNull();});
+});

@@ -1,0 +1,2 @@
+import{describe,it,expect,vi}from'vitest';import{pollJob}from'./api';
+describe('job polling',()=>{it('stops at terminal state',async()=>{vi.stubGlobal('fetch',vi.fn().mockResolvedValue({ok:true,json:async()=>({job_id:'x',status:'FAILED'})}));const seen:string[]=[];const result=await pollJob('x','token',new AbortController().signal,j=>seen.push(j.status));expect(result?.status).toBe('FAILED');expect(seen).toEqual(['FAILED']);vi.unstubAllGlobals();});});
